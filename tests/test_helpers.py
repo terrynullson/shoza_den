@@ -29,12 +29,22 @@ class TestDeepSeekParsing(unittest.TestCase):
         out = text_utils.extract_variants_from_text(raw, 3)
         self.assertEqual(out, ["a", "b", "c"])
 
+    def test_extract_variants_from_numbered_lines(self):
+        raw = "1) один\n2) два\n3) три"
+        out = text_utils.extract_variants_from_text(raw, 2)
+        self.assertEqual(out, ["один", "два"])
+
 
 class TestCallbackParsing(unittest.TestCase):
     def test_parse_cb_data(self):
         key, action = text_utils.parse_cb_data("abcd1234|pick:2")
         self.assertEqual(key, "abcd1234")
         self.assertEqual(action, "pick:2")
+
+    def test_parse_cb_data_without_separator(self):
+        key, action = text_utils.parse_cb_data("legacy_payload")
+        self.assertEqual(key, "")
+        self.assertEqual(action, "legacy_payload")
 
 
 if __name__ == "__main__":

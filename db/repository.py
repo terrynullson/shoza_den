@@ -17,7 +17,10 @@ APPROVAL_AUTO = "approved_auto"
 
 
 async def get_connection(db_path: str):
-    return await aiosqlite.connect(db_path)
+    conn = await aiosqlite.connect(db_path)
+    # Мягкая защита от "database is locked" при коротких конкурентных операциях.
+    await conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
 
 
 async def ensure_db(db_path: str) -> None:

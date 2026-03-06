@@ -314,8 +314,12 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not _require_admin(update):
         await update.message.reply_text("Команда недоступна.")
         return
+    had_session = _get_session(update.effective_chat.id) is not None
     _drop_session(update.effective_chat.id)
-    await update.message.reply_text("Сценарий отменён.")
+    if had_session:
+        await update.message.reply_text("Сценарий отменён.")
+    else:
+        await update.message.reply_text("Активного сценария нет.")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -429,6 +433,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         _drop_session(chat.id)
         await context.bot.send_message(chat_id=chat.id, text="Опубликовано в канал и сохранено в БД.")
+        return
+
+    await context.bot.send_message(
+        chat_id=chat.id,
+        text="Неизвестное действие. Запусти /prepare и используй актуальные кнопки.",
+    )
 
 
 async def on_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

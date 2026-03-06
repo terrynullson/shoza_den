@@ -17,6 +17,7 @@
 - DeepSeek как основной AI-провайдер + fallback на `simple` при ошибках.
 - SQLite-история публикаций.
 - Защита от устаревших inline-кнопок через `session_key` в callback data.
+- Понятные статусы доработки: `updated` / `unchanged` / `failed`.
 
 ## Ключевые правила
 
@@ -42,10 +43,23 @@ python -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
+Для Windows PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+```
+
 5. Запусти:
 
 ```bash
 .venv/bin/python run.py
+```
+
+Для Windows PowerShell:
+
+```powershell
+.\.venv\Scripts\python run.py
 ```
 
 ## Команды
@@ -58,6 +72,7 @@ python -m venv .venv
 
 - `python run.py` — polling + команды + ежедневный пост в `SHOZA_POST_HOUR:SHOZA_POST_MINUTE`.
 - `python run.py once` — единоразово попытаться отправить пост за сегодня.
+- Если `SHOZA_ADMIN_CHAT_ID` не задан, бот работает только в автопост-режиме без admin-команд.
 
 Время расписания всегда берётся из локальной timezone сервера/хоста, где запущен бот.
 
@@ -74,6 +89,24 @@ SHOZA_AI_PROVIDER=deepseek   # или simple | yandex | local
 Важно по refine:
 - если DeepSeek недоступен во время доработки, бот честно сообщает, что доработка не применена;
 - если AI вернул тот же текст, бот сообщает, что изменений нет.
+
+## Обязательные env
+
+Минимум для работы:
+- `SHOZA_BOT_TOKEN`
+- `SHOZA_CHANNEL_ID`
+- `SHOZA_ADMIN_CHAT_ID` (обязательно для `/status`, `/prepare`, `/cancel`)
+
+Для DeepSeek:
+- `SHOZA_AI_PROVIDER=deepseek`
+- `SHOZA_DEEPSEEK_API_KEY`
+
+Опционально:
+- `SHOZA_DEEPSEEK_MODEL`
+- `SHOZA_DEEPSEEK_BASE_URL`
+- `SHOZA_AI_TIMEOUT_SECONDS`
+- `SHOZA_POST_HOUR`, `SHOZA_POST_MINUTE`
+- `SHOZA_DATA_DIR`
 
 ## База данных
 
@@ -100,6 +133,7 @@ SQLite-файл по умолчанию: `data/posts.db`.
 7. **Cancel**: нажать `Отмена` или `/cancel`, проверить закрытие сессии.
 8. **Fallback**: временно сломать `SHOZA_DEEPSEEK_API_KEY`, запустить `/prepare`, убедиться что варианты пришли через `simple`.
 9. **Stale buttons**: начать `/prepare`, потом `/cancel` и нажать старую кнопку — бот должен показать, что кнопка устарела.
+10. **Restart behavior**: перезапустить процесс бота во время активной сессии и убедиться, что старая сессия сброшена (in-memory), затем снова выполнить `/prepare`.
 
 ## Минимальные тесты
 
