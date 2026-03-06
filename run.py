@@ -55,6 +55,7 @@ CB_BACK = "back_to_variants"
 @dataclass
 class AdminSession:
     session_key: str
+    post_date: date
     day_name: str
     variants: List[str] = field(default_factory=list)
     selected_index: Optional[int] = None
@@ -63,9 +64,13 @@ class AdminSession:
     waiting_for: Optional[str] = None  # edit_instruction | manual_text
     draft_source: str = "ai_variant"
     ai_provider: str = "simple"
+    source_mode: str = "manual_prepare"  # manual_prepare | daily_auto
+    timeout_job_name: Optional[str] = None
 
 
 SESSIONS: dict[int, AdminSession] = {}
+AUTO_CANCELLED_DATES: set[str] = set()
+PUBLISH_LOCK = asyncio.Lock()
 
 
 def today_weekday_ru() -> str:
@@ -93,8 +98,8 @@ def _normalize_text(text: str) -> str:
     return normalize_text(text)
 
 
-def _to_final_post_formats(raw_text: str, day_name: str) -> tuple[str, str]:
-    return to_final_post_formats(raw_text, day_name)
+def _to_final_post_formats(raw_text: str, day_name: str, post_date: Optional[date] = None) -> tuple[str, str]:
+    return to_final_post_formats(raw_text, day_name, post_date=post_date)
 
 
 def _cb_data(session_key: str, action: str) -> str:
@@ -148,6 +153,26 @@ def _variants_text(variants: List[str]) -> str:
     for idx, item in enumerate(variants[:5], 1):
         lines.append(f"{idx}. {_normalize_text(item)}")
     return "\n".join(lines)
+
+
+def _timeout_job_name(chat_id: int, post_date: date, session_key: str) -> str:
+    return f"review-timeout:{chat_id}:{post_date.isoformat()}:{session_key}"
+
+
+def _pick_timeout_variant(session: AdminSession) -> tuple[str, int]:
+    if not session.variants:
+        fallback = session.current_text or f"Сегодня {session.day_name}."
+        return fallback, 0
+    idx = 2 if len(session.variants) >= 3 else 0
+    return session.variants[idx], idx
+
+
+def _cancel_timeout_job(job_queue, session: AdminSession) -> None:
+    if not job_queue or not session.timeout_job_name:
+        return
+    for job in job_queue.get_jobs_by_name(session.timeout_job_name):
+        job.schedule_removal()
+    session.timeout_job_name = None
 
 
 async def _safe_generate_variants(day_name: str, count: int = 5) -> tuple[List[str], str]:
@@ -209,7 +234,7 @@ async def _send_preview_message(
     session: AdminSession,
     note: str = "",
 ) -> None:
-    plain, html_text = _to_final_post_formats(session.current_text, session.day_name)
+    plain, html_text = _to_final_post_formats(session.current_text, session.day_name, post_date=session.post_date)
     session.preview_text = plain
     text = f"Предпросмотр:\n\n{html_text}"
     if note:
@@ -244,6 +269,140 @@ async def _send_to_channel(bot: Bot, html_text: str) -> None:
     raise RuntimeError(f"Failed to send channel message: {last_error}")
 
 
+async def _publish_session_text(
+    bot: Bot,
+    session: AdminSession,
+    raw_text: str,
+    approval_status: str,
+    draft_source: str,
+) -> str:
+    """
+    Возвращает статус:
+    - published
+    - already_posted
+    """
+    async with PUBLISH_LOCK:
+        existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
+        if existing:
+            return "already_posted"
+
+        plain_text, html_text = _to_final_post_formats(raw_text, session.day_name, post_date=session.post_date)
+        await _send_to_channel(bot, html_text)
+        await repository.insert_post(
+            config.DB_PATH,
+            post_date=session.post_date,
+            day_of_week=session.day_name,
+            message_text=plain_text,
+            approval_status=approval_status,
+            ai_provider=session.ai_provider,
+            draft_source=draft_source,
+            sent_at=datetime.utcnow().isoformat() + "Z",
+        )
+        return "published"
+
+
+async def _start_review_session(
+    bot: Bot,
+    chat_id: int,
+    post_date: date,
+    is_auto: bool,
+    job_queue=None,
+) -> tuple[bool, str]:
+    existing_post = await repository.get_post_by_date(config.DB_PATH, post_date)
+    if existing_post:
+        return False, "Пост за сегодня уже опубликован."
+
+    existing_session = _get_session(chat_id)
+    if existing_session and existing_session.post_date == post_date:
+        return False, "Сессия на сегодня уже активна."
+    if existing_session:
+        _cancel_timeout_job(job_queue, existing_session)
+        _drop_session(chat_id)
+
+    day_name = WEEKDAYS[post_date.weekday()]
+    variants, provider = await _safe_generate_variants(day_name, count=5)
+    session = AdminSession(
+        session_key=token_hex(4),
+        post_date=post_date,
+        day_name=day_name,
+        variants=variants,
+        ai_provider=provider,
+        source_mode="daily_auto" if is_auto else "manual_prepare",
+    )
+    SESSIONS[chat_id] = session
+
+    if is_auto:
+        timeout_minutes = max(1, int(config.REVIEW_TIMEOUT_MINUTES))
+        session.timeout_job_name = _timeout_job_name(chat_id, post_date, session.session_key)
+        if job_queue:
+            job_queue.run_once(
+                _on_review_timeout,
+                when=timeout_minutes * 60,
+                name=session.timeout_job_name,
+                data={"chat_id": chat_id, "session_key": session.session_key, "post_date": post_date.isoformat()},
+            )
+        intro = "Доброе утро. Вот 5 вариантов на сегодня."
+    else:
+        intro = "Выбери вариант поста за сегодня:"
+
+    message_text = _variants_text(variants)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"{intro}\n\n{message_text}",
+        reply_markup=_variants_keyboard(session.session_key),
+    )
+    return True, "ok"
+
+
+async def _on_review_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = context.job.data if context.job else {}
+    chat_id = int(data.get("chat_id")) if data and data.get("chat_id") is not None else None
+    session_key = data.get("session_key") if data else None
+    post_date_raw = data.get("post_date") if data else ""
+    if not chat_id or not session_key:
+        return
+
+    session = _get_session(chat_id)
+    if not session:
+        return
+    if session.session_key != session_key:
+        return
+    if session.source_mode != "daily_auto":
+        return
+    if post_date_raw and post_date_raw in AUTO_CANCELLED_DATES:
+        _drop_session(chat_id)
+        return
+
+    raw_text, idx = _pick_timeout_variant(session)
+    try:
+        status = await _publish_session_text(
+            context.bot,
+            session=session,
+            raw_text=raw_text,
+            approval_status=repository.APPROVAL_TIMEOUT,
+            draft_source="timeout_auto",
+        )
+    except Exception:
+        log.exception("Timeout auto-publish failed")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Таймаут сработал, но автопубликация не удалась. Запусти /prepare вручную.",
+        )
+        return
+
+    _drop_session(chat_id)
+    if status == "published":
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"Ответа не было, опубликовал автоматически вариант {idx + 1}.",
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Таймаут завершён: пост за сегодня уже опубликован, повтор не делал.",
+        )
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.message:
         return
@@ -273,39 +432,27 @@ async def cmd_prepare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if update.effective_chat.type != "private":
         await update.message.reply_text("Подготовку поста запускай только в личке с ботом.")
         return
-    existing_session = _get_session(update.effective_chat.id)
-    if existing_session:
-        await update.message.reply_text(
-            "У тебя уже есть активная сессия. Заверши её или нажми /cancel.",
-            reply_markup=_variants_keyboard(existing_session.session_key),
-        )
-        return
-
-    today = date.today()
-    existing = await repository.get_post_by_date(config.DB_PATH, today)
-    if existing:
-        await update.message.reply_text("Пост за сегодня уже опубликован, повторная публикация заблокирована.")
-        return
-
-    day_name = today_weekday_ru()
     try:
-        variants, provider = await _safe_generate_variants(day_name, count=5)
+        ok, reason = await _start_review_session(
+            context.bot,
+            chat_id=update.effective_chat.id,
+            post_date=date.today(),
+            is_auto=False,
+            job_queue=context.job_queue,
+        )
     except Exception:
         log.exception("Failed to generate variants")
         await update.message.reply_text("Не удалось подготовить варианты поста. Попробуй позже.")
         return
-
-    SESSIONS[update.effective_chat.id] = AdminSession(
-        session_key=token_hex(4),
-        day_name=day_name,
-        variants=variants,
-        ai_provider=provider,
-    )
-    created_session = SESSIONS[update.effective_chat.id]
-    await update.message.reply_text(
-        _variants_text(variants),
-        reply_markup=_variants_keyboard(created_session.session_key),
-    )
+    if not ok:
+        active = _get_session(update.effective_chat.id)
+        if active and active.post_date == date.today():
+            await update.message.reply_text(
+                f"{reason} Заверши текущую сессию или нажми /cancel.",
+                reply_markup=_variants_keyboard(active.session_key),
+            )
+        else:
+            await update.message.reply_text(reason)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -314,7 +461,12 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not _require_admin(update):
         await update.message.reply_text("Команда недоступна.")
         return
-    had_session = _get_session(update.effective_chat.id) is not None
+    session = _get_session(update.effective_chat.id)
+    had_session = session is not None
+    if session:
+        _cancel_timeout_job(context.job_queue, session)
+        if session.source_mode == "daily_auto":
+            AUTO_CANCELLED_DATES.add(session.post_date.isoformat())
     _drop_session(update.effective_chat.id)
     if had_session:
         await update.message.reply_text("Сценарий отменён.")
@@ -334,7 +486,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     session = _get_session(chat.id)
     if not session:
-        await query.answer("Сценарий неактивен. Запусти /prepare снова.", show_alert=True)
+        existing_today = await repository.get_post_by_date(config.DB_PATH, date.today())
+        if existing_today:
+            await query.answer("Сценарий уже завершён: пост за сегодня опубликован.", show_alert=True)
+        else:
+            await query.answer("Сценарий неактивен. Запусти /prepare снова.", show_alert=True)
         return
 
     payload = query.data or ""
@@ -387,14 +543,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == CB_CANCEL:
+        _cancel_timeout_job(context.job_queue, session)
+        if session.source_mode == "daily_auto":
+            AUTO_CANCELLED_DATES.add(session.post_date.isoformat())
         _drop_session(chat.id)
-        await context.bot.send_message(chat_id=chat.id, text="Сценарий отменён.")
+        if session.source_mode == "daily_auto":
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text="Сценарий отменён. Автопубликации по таймауту сегодня не будет.",
+            )
+        else:
+            await context.bot.send_message(chat_id=chat.id, text="Сценарий отменён.")
         return
 
     if data == CB_PUBLISH:
-        today = date.today()
-        existing = await repository.get_post_by_date(config.DB_PATH, today)
+        existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
         if existing:
+            _cancel_timeout_job(context.job_queue, session)
             _drop_session(chat.id)
             await context.bot.send_message(
                 chat_id=chat.id,
@@ -405,9 +570,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await context.bot.send_message(chat_id=chat.id, text="Нет текста для публикации.")
             return
 
-        plain_text, html_text = _to_final_post_formats(session.current_text, session.day_name)
         try:
-            await _send_to_channel(context.bot, html_text)
+            approval_status = (
+                repository.APPROVAL_MANUAL_FULL
+                if session.draft_source.startswith("manual")
+                else repository.APPROVAL_APPROVED
+            )
+            status = await _publish_session_text(
+                context.bot,
+                session=session,
+                raw_text=session.current_text,
+                approval_status=approval_status,
+                draft_source=session.draft_source,
+            )
         except Exception:
             log.exception("Manual publish failed")
             await context.bot.send_message(
@@ -416,23 +591,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
-        approval_status = (
-            repository.APPROVAL_MANUAL_FULL
-            if session.draft_source.startswith("manual")
-            else repository.APPROVAL_APPROVED
-        )
-        await repository.insert_post(
-            config.DB_PATH,
-            post_date=today,
-            day_of_week=session.day_name,
-            message_text=plain_text,
-            approval_status=approval_status,
-            ai_provider=session.ai_provider,
-            draft_source=session.draft_source,
-            sent_at=datetime.utcnow().isoformat() + "Z",
-        )
+        _cancel_timeout_job(context.job_queue, session)
         _drop_session(chat.id)
-        await context.bot.send_message(chat_id=chat.id, text="Опубликовано в канал и сохранено в БД.")
+        if status == "published":
+            await context.bot.send_message(chat_id=chat.id, text="Опубликовано в канал и сохранено в БД.")
+        else:
+            await context.bot.send_message(chat_id=chat.id, text="Пост за сегодня уже опубликован. Повтор не делал.")
         return
 
     await context.bot.send_message(
@@ -512,7 +676,7 @@ async def run_today_post(bot: Optional[Bot] = None) -> None:
 
     variants, provider = await _safe_generate_variants(day_name, count=1)
     raw_text = variants[0] if variants else f"Сегодня {day_name}."
-    plain_text, html_text = _to_final_post_formats(raw_text, day_name)
+    plain_text, html_text = _to_final_post_formats(raw_text, day_name, post_date=today)
 
     send_bot = bot or Bot(token=config.BOT_TOKEN)
     await _send_to_channel(send_bot, html_text)
@@ -556,9 +720,25 @@ async def scheduler_loop() -> None:
 
 
 async def daily_job(context) -> None:
-    """Ежедневный пост по расписанию (для режима с Application)."""
+    """Ежедневный запуск review-сценария для админа."""
     try:
-        await run_today_post(bot=context.bot)
+        if not config.ADMIN_CHAT_ID:
+            await run_today_post(bot=context.bot)
+            return
+        chat_id = int(config.ADMIN_CHAT_ID)
+        today = date.today()
+        if today.isoformat() in AUTO_CANCELLED_DATES:
+            log.info("Daily review skipped: auto-publish cancelled by admin for %s", today)
+            return
+        ok, reason = await _start_review_session(
+            context.bot,
+            chat_id=chat_id,
+            post_date=today,
+            is_auto=True,
+            job_queue=context.job_queue,
+        )
+        if not ok:
+            log.info("Daily review skipped: %s", reason)
     except Exception as e:
         log.exception("Ошибка при отправке поста: %s", e)
 
@@ -595,9 +775,10 @@ def _run_with_bot() -> None:
     app.job_queue.run_daily(daily_job, time=time(config.POST_HOUR, config.POST_MINUTE))
     log.info(
         "Бот запущен. Команды в личке (только admin): /status, /prepare, /cancel. "
-        "Расписание: %02d:%02d",
+        "Авто-review: %02d:%02d, таймаут %d мин.",
         config.POST_HOUR,
         config.POST_MINUTE,
+        config.REVIEW_TIMEOUT_MINUTES,
     )
     app.run_polling(drop_pending_updates=True)
 

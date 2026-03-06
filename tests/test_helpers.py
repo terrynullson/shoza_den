@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from datetime import date
 
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -21,6 +22,24 @@ class TestFormatting(unittest.TestCase):
         plain, html_text = text_utils.to_final_post_formats("короткий пост", "вторник")
         self.assertIn("вторник", plain.lower())
         self.assertIn("<b>вторник</b>", html_text.lower())
+
+    def test_holiday_ps_is_added(self):
+        plain, html_text = text_utils.to_final_post_formats(
+            "эх, суббота, проснулся как легенда",
+            "суббота",
+            post_date=date(2026, 3, 8),
+        )
+        self.assertIn("p.s.", plain.lower())
+        self.assertIn("международным женским днём", plain.lower())
+        self.assertIn("p.s.", html_text.lower())
+
+    def test_no_holiday_ps_on_regular_day(self):
+        plain, _ = text_utils.to_final_post_formats(
+            "эх, среда, где мой телепорт",
+            "среда",
+            post_date=date(2026, 3, 9),
+        )
+        self.assertNotIn("p.s.", plain.lower())
 
 
 class TestDeepSeekParsing(unittest.TestCase):

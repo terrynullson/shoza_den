@@ -2,6 +2,7 @@
 import html
 import json
 import re
+from datetime import date
 from typing import List
 
 
@@ -18,13 +19,63 @@ def ensure_day_present(text: str, day_name: str) -> str:
     return f"Сегодня {day_name}. {text}"
 
 
-def to_final_post_formats(raw_text: str, day_name: str) -> tuple[str, str]:
+HOLIDAY_PS_BY_DATE: dict[tuple[int, int], List[str]] = {
+    (1, 1): [
+        "p.s. с новым годом. оливье уже смотрит на тебя.",
+    ],
+    (2, 14): [
+        "p.s. с днём влюблённых. люби хотя бы свой чайник.",
+    ],
+    (3, 1): [
+        "p.s. с днём кошек. мурчи уверенно.",
+    ],
+    (3, 8): [
+        "p.s. с праздником, дамы. с международным женским днём.",
+    ],
+    (4, 1): [
+        "p.s. с днём смеха. можно официально нести чушь.",
+    ],
+    (5, 1): [
+        "p.s. с первым мая. шашлык где-то рядом, держись.",
+    ],
+    (6, 1): [
+        "p.s. с днём защиты детей. внутреннего тоже береги.",
+    ],
+    (10, 31): [
+        "p.s. хэллоуин. если тень странная — это нормально.",
+    ],
+    (12, 31): [
+        "p.s. с наступающим. салаты уже в боевой готовности.",
+    ],
+}
+
+
+def _stable_index(seed: str, length: int) -> int:
+    if length <= 1:
+        return 0
+    return sum(ord(ch) for ch in seed) % length
+
+
+def get_holiday_ps(post_date: date, base_text: str = "") -> str:
+    variants = HOLIDAY_PS_BY_DATE.get((post_date.month, post_date.day))
+    if not variants:
+        return ""
+    idx = _stable_index(f"{post_date.isoformat()}|{base_text}", len(variants))
+    return variants[idx]
+
+
+def to_final_post_formats(raw_text: str, day_name: str, post_date: date | None = None) -> tuple[str, str]:
     """
     Возвращает:
     - plain_text для хранения в БД;
     - html_text для отправки в Telegram с обязательным жирным днём недели.
     """
     plain = ensure_day_present(normalize_text(raw_text), day_name)
+    effective_date = post_date or date.today()
+    holiday_ps = get_holiday_ps(effective_date, plain)
+    if holiday_ps and "p.s." not in plain.lower():
+        plain = f"{plain}\n{holiday_ps}"
+
     pattern = rf"(?i)\b{re.escape(day_name)}\b"
     match = re.search(pattern, plain)
     if not match:

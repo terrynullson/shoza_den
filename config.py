@@ -35,3 +35,4 @@ DB_PATH = str(DATA_DIR / "posts.db")
 # Отдельная timezone-инфраструктура в проекте не используется намеренно.
 POST_HOUR = int(_env("SHOZA_POST_HOUR", "7"))
 POST_MINUTE = int(_env("SHOZA_POST_MINUTE", "0"))
+REVIEW_TIMEOUT_MINUTES = int(_env("SHOZA_REVIEW_TIMEOUT_MINUTES", "45"))
