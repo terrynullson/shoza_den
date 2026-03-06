@@ -35,7 +35,8 @@ async def _migrate_columns(db_path: str) -> None:
     Минимальная миграция для существующих БД:
     добавляем диагностические поля, если их ещё нет.
     """
-    async with await get_connection(db_path) as conn:
+    conn = await get_connection(db_path)
+    try:
         cur = await conn.execute("PRAGMA table_info(posts)")
         rows = await cur.fetchall()
         columns = {row[1] for row in rows}
@@ -53,6 +54,8 @@ async def _migrate_columns(db_path: str) -> None:
             "ALTER TABLE posts ADD COLUMN draft_source TEXT NOT NULL DEFAULT 'auto'",
         )
         await conn.commit()
+    finally:
+        await conn.close()
 
 
 async def _add_column_if_missing(conn: aiosqlite.Connection, columns: set[str], name: str, ddl: str) -> None:
@@ -78,7 +81,8 @@ async def insert_post(
     draft_source: str = "auto",
     sent_at: Optional[str] = None,
 ) -> int:
-    async with await get_connection(db_path) as conn:
+    conn = await get_connection(db_path)
+    try:
         await conn.execute(
             """
             INSERT INTO posts (
@@ -100,10 +104,13 @@ async def insert_post(
         cur = await conn.execute("SELECT last_insert_rowid()")
         row = await cur.fetchone()
         return row[0] if row else 0
+    finally:
+        await conn.close()
 
 
 async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
-    async with await get_connection(db_path) as conn:
+    conn = await get_connection(db_path)
+    try:
         conn.row_factory = aiosqlite.Row
         cur = await conn.execute(
             """
@@ -115,6 +122,8 @@ async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+    finally:
+        await conn.close()
 
 
 async def list_posts(
@@ -122,7 +131,8 @@ async def list_posts(
     limit: int = 100,
     approval_status: Optional[str] = None,
 ) -> List[dict]:
-    async with await get_connection(db_path) as conn:
+    conn = await get_connection(db_path)
+    try:
         conn.row_factory = aiosqlite.Row
         if approval_status:
             cur = await conn.execute(
@@ -140,13 +150,18 @@ async def list_posts(
             )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+    finally:
+        await conn.close()
 
 
 async def stats_by_approval(db_path: str) -> dict:
     """Количество постов по каждому статусу — для аналитики."""
-    async with await get_connection(db_path) as conn:
+    conn = await get_connection(db_path)
+    try:
         cur = await conn.execute(
             "SELECT approval_status, COUNT(*) AS cnt FROM posts GROUP BY approval_status"
         )
         rows = await cur.fetchall()
         return {row[0]: row[1] for row in rows}
+    finally:
+        await conn.close()
