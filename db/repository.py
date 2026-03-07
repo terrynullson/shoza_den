@@ -30,6 +30,62 @@ async def get_connection(db_path: str):
     return conn
 
 
+_MIGRATION_POSTS_MULTIPLE = "posts_allow_multiple_per_date"
+
+
+async def _migrate_posts_allow_multiple_per_date(db_path: str) -> None:
+    """
+    Один раз убирает UNIQUE(post_date): пересоздаёт таблицу posts без ограничения,
+    копирует данные. После миграции за один день может быть несколько записей.
+    """
+    conn = await get_connection(db_path)
+    try:
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)"
+        )
+        cur = await conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = ?",
+            (_MIGRATION_POSTS_MULTIPLE,),
+        )
+        if await cur.fetchone():
+            return
+        await conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS posts_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_date DATE NOT NULL,
+                day_of_week TEXT NOT NULL,
+                message_text TEXT NOT NULL,
+                approval_status TEXT NOT NULL,
+                ai_provider TEXT NOT NULL DEFAULT 'simple',
+                draft_source TEXT NOT NULL DEFAULT 'auto',
+                channel_message_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                sent_at TEXT
+            );
+            INSERT INTO posts_new SELECT id, post_date, day_of_week, message_text, approval_status,
+                ai_provider, draft_source, channel_message_id, created_at, sent_at FROM posts;
+            DROP TABLE posts;
+            ALTER TABLE posts_new RENAME TO posts;
+            CREATE INDEX IF NOT EXISTS idx_posts_post_date ON posts(post_date);
+            CREATE INDEX IF NOT EXISTS idx_posts_approval_status ON posts(approval_status);
+            """
+        )
+        await conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version) VALUES(?)",
+            (_MIGRATION_POSTS_MULTIPLE,),
+        )
+        await conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_message_id
+                ON posts(channel_message_id) WHERE channel_message_id IS NOT NULL
+            """
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+
+
 async def ensure_db(db_path: str) -> None:
     schema_path = (Path(__file__).parent / "schema.sql").resolve()
     init_db(db_path, schema_path)
@@ -41,6 +97,8 @@ async def _migrate_columns(db_path: str) -> None:
     Минимальная миграция для существующих БД:
     добавляем только недостающие колонки/индексы/таблицы.
     """
+    await _migrate_posts_allow_multiple_per_date(db_path)
+
     conn = await get_connection(db_path)
     try:
         cur = await conn.execute("PRAGMA table_info(posts)")
@@ -149,7 +207,21 @@ async def insert_post(
         await conn.close()
 
 
+async def has_post_for_date(db_path: str, post_date: date) -> bool:
+    """Есть ли хотя бы один пост за указанную дату (для safe-mode и проверок)."""
+    conn = await get_connection(db_path)
+    try:
+        cur = await conn.execute(
+            "SELECT 1 FROM posts WHERE post_date = ? LIMIT 1",
+            (post_date.isoformat(),),
+        )
+        return await cur.fetchone() is not None
+    finally:
+        await conn.close()
+
+
 async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
+    """Возвращает одну запись за дату (последнюю по id), если есть. Для совместимости."""
     conn = await get_connection(db_path)
     try:
         conn.row_factory = aiosqlite.Row
@@ -157,7 +229,7 @@ async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
             """
             SELECT id, post_date, day_of_week, message_text, approval_status,
                    ai_provider, draft_source, channel_message_id, created_at, sent_at
-            FROM posts WHERE post_date = ?
+            FROM posts WHERE post_date = ? ORDER BY id DESC LIMIT 1
             """,
             (post_date.isoformat(),),
         )
@@ -190,43 +262,6 @@ async def get_post_counts_by_date(db_path: str, post_date: date) -> tuple[int, i
         manual = int(row[0] or 0)
         aut = int(row[1] or 0)
         return aut, manual
-    finally:
-        await conn.close()
-
-
-async def update_post_by_date(
-    db_path: str,
-    post_date: date,
-    day_of_week: str,
-    message_text: str,
-    approval_status: str,
-    ai_provider: str,
-    draft_source: str,
-    sent_at: Optional[str],
-    channel_message_id: Optional[int],
-) -> None:
-    """Обновляет существующую запись по post_date (для prepare_force — второй пост за день)."""
-    conn = await get_connection(db_path)
-    try:
-        await conn.execute(
-            """
-            UPDATE posts
-            SET day_of_week = ?, message_text = ?, approval_status = ?,
-                ai_provider = ?, draft_source = ?, sent_at = ?, channel_message_id = ?
-            WHERE post_date = ?
-            """,
-            (
-                day_of_week,
-                message_text,
-                approval_status,
-                ai_provider,
-                draft_source,
-                sent_at,
-                channel_message_id,
-                post_date.isoformat(),
-            ),
-        )
-        await conn.commit()
     finally:
         await conn.close()
 

@@ -1,6 +1,7 @@
 -- История постов канала «День, если что»
 -- Статусы одобрения: различаем ручное одобрение, тайм-аут и полностью ручной пост
 
+-- Одна публикация = одна запись; за один день может быть несколько постов (авт., руч., force).
 CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     post_date DATE NOT NULL,
@@ -11,8 +12,7 @@ CREATE TABLE IF NOT EXISTS posts (
     draft_source TEXT NOT NULL DEFAULT 'auto',
     channel_message_id INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    sent_at TEXT,
-    UNIQUE(post_date)
+    sent_at TEXT
 );
 
 -- approval_status:

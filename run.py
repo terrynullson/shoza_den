@@ -463,28 +463,14 @@ async def _publish_session_text(
     - already_posted
     """
     async with PUBLISH_LOCK:
-        existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
-        if existing and session.source_mode != "prepare_force":
+        has_post = await repository.has_post_for_date(config.DB_PATH, session.post_date)
+        if has_post and session.source_mode != "prepare_force":
             return "already_posted"
 
         plain_text, html_text = _to_final_post_formats(raw_text, session.day_name, post_date=session.post_date)
         sent_message = await _send_to_channel(bot, html_text)
         sent_at_iso = _to_utc_iso(sent_message.date)
         ch_id = sent_message.message_id
-
-        if existing and session.source_mode == "prepare_force":
-            await repository.update_post_by_date(
-                config.DB_PATH,
-                post_date=session.post_date,
-                day_of_week=session.day_name,
-                message_text=plain_text,
-                approval_status=approval_status,
-                ai_provider=session.ai_provider,
-                draft_source=draft_source,
-                sent_at=sent_at_iso,
-                channel_message_id=ch_id,
-            )
-            return "published"
 
         await repository.insert_post(
             config.DB_PATH,
@@ -509,8 +495,7 @@ async def _start_review_session(
     force: bool = False,
 ) -> tuple[bool, str]:
     if not force:
-        existing_post = await repository.get_post_by_date(config.DB_PATH, post_date)
-        if existing_post:
+        if await repository.has_post_for_date(config.DB_PATH, post_date):
             return False, "Пост за сегодня уже опубликован."
 
     existing_session = _get_session(chat_id)
@@ -742,16 +727,6 @@ async def _handle_observation_callback(
 
     post_date = date.fromisoformat(obs["observed_date_local"])
     if action == CB_OBS_CONFIRM:
-        existing = await repository.get_post_by_date(config.DB_PATH, post_date)
-        if existing:
-            await repository.mark_channel_observation_reviewed(
-                config.DB_PATH,
-                observation_id=observation_id,
-                status=repository.OBS_STATUS_IGNORED,
-                reviewed_at=_to_utc_iso(now_msk()),
-            )
-            await bot.send_message(chat_id=chat_id, text="Пост за этот день уже есть в базе. Кандидат помечен как игнор.")
-            return
         await repository.insert_post(
             config.DB_PATH,
             post_date=post_date,
@@ -983,8 +958,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     session = _get_session(chat.id)
     if not session:
-        existing_today = await repository.get_post_by_date(config.DB_PATH, today_msk())
-        if existing_today:
+        has_today = await repository.has_post_for_date(config.DB_PATH, today_msk())
+        if has_today:
             await query.answer("Сценарий уже завершён: пост за сегодня опубликован.", show_alert=True)
         else:
             await query.answer("Сценарий неактивен. Запусти /prepare снова.", show_alert=True)
@@ -1089,8 +1064,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if data == CB_PUBLISH:
-        existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
-        if existing and session.source_mode != "prepare_force":
+        has_post = await repository.has_post_for_date(config.DB_PATH, session.post_date)
+        if has_post and session.source_mode != "prepare_force":
             _cancel_timeout_job(context.job_queue, session)
             _drop_session(chat.id)
             await context.bot.send_message(
@@ -1204,8 +1179,7 @@ async def run_today_post(bot: Optional[Bot] = None) -> None:
     day_name = today_weekday_ru()
 
     # Уже постили на сегодня?
-    existing = await repository.get_post_by_date(config.DB_PATH, today)
-    if existing:
+    if await repository.has_post_for_date(config.DB_PATH, today):
         log.info("Пост на сегодня уже есть, пропуск. post_date=%s", today)
         return
 
@@ -1278,8 +1252,7 @@ async def daily_job(context) -> None:
             log.info("Daily review skipped: auto-publish cancelled by admin for %s", today)
             _schedule_next_daily_review(context.application)
             return
-        existing = await repository.get_post_by_date(config.DB_PATH, today)
-        if existing:
+        if await repository.has_post_for_date(config.DB_PATH, today):
             log.info("Daily review skipped: post already exists for %s", today)
             _schedule_next_daily_review(context.application)
             return
