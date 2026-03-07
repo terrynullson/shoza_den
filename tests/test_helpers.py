@@ -2,13 +2,18 @@ import os
 import sys
 import unittest
 from datetime import date
-
+from zoneinfo import ZoneInfo
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+# Минимальный env для импорта run (без реального бота)
+os.environ.setdefault("SHOZA_BOT_TOKEN", "test:token")
+os.environ.setdefault("SHOZA_CHANNEL_ID", "@test")
+
 import text_utils  # noqa: E402
+import run  # noqa: E402
 
 
 class TestFormatting(unittest.TestCase):
@@ -64,6 +69,55 @@ class TestCallbackParsing(unittest.TestCase):
         key, action = text_utils.parse_cb_data("legacy_payload")
         self.assertEqual(key, "")
         self.assertEqual(action, "legacy_payload")
+
+
+class TestObservationCallback(unittest.TestCase):
+    def test_parse_observation_cb_confirm(self):
+        action, obs_id = run._parse_observation_cb("obs:confirm:123")
+        self.assertEqual(action, "confirm")
+        self.assertEqual(obs_id, 123)
+
+    def test_parse_observation_cb_ignore(self):
+        action, obs_id = run._parse_observation_cb("obs:ignore:456")
+        self.assertEqual(action, "ignore")
+        self.assertEqual(obs_id, 456)
+
+    def test_parse_observation_cb_prepare(self):
+        action, obs_id = run._parse_observation_cb("obs:prepare:789")
+        self.assertEqual(action, "prepare")
+        self.assertEqual(obs_id, 789)
+
+    def test_parse_observation_cb_non_obs(self):
+        action, obs_id = run._parse_observation_cb("session|pick:0")
+        self.assertIsNone(action)
+        self.assertIsNone(obs_id)
+
+    def test_observation_cb_data_roundtrip(self):
+        data = run._observation_cb_data("confirm", 42)
+        self.assertTrue(data.startswith("obs:"))
+        action, obs_id = run._parse_observation_cb(data)
+        self.assertEqual(action, "confirm")
+        self.assertEqual(obs_id, 42)
+
+
+class TestTimezoneHelpers(unittest.TestCase):
+    def test_now_msk_has_timezone(self):
+        now = run.now_msk()
+        self.assertIsNotNone(now.tzinfo)
+        self.assertEqual(str(now.tzinfo), "Europe/Moscow")
+
+    def test_today_msk_is_date(self):
+        today = run.today_msk()
+        self.assertIsInstance(today, date)
+
+    def test_next_auto_review_at_future(self):
+        next_run = run._next_auto_review_at()
+        now = run.now_msk()
+        self.assertGreaterEqual(
+            (next_run - now).total_seconds(),
+            -86400,
+            "next review should be today or tomorrow",
+        )
 
 
 if __name__ == "__main__":

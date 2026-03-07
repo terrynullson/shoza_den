@@ -10,11 +10,11 @@ import logging
 import sys
 from secrets import token_hex
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, time
+from datetime import date, datetime, timedelta, time, timezone
 from typing import List, Optional
 
 from dotenv import load_dotenv
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -50,6 +50,10 @@ CB_CANCEL = "cancel_flow"
 CB_PUBLISH = "publish"
 CB_REFINE = "refine"
 CB_BACK = "back_to_variants"
+CB_OBS_PREFIX = "obs:"
+CB_OBS_CONFIRM = "confirm"
+CB_OBS_IGNORE = "ignore"
+CB_OBS_PREPARE = "prepare"
 
 
 @dataclass
@@ -74,7 +78,84 @@ PUBLISH_LOCK = asyncio.Lock()
 
 
 def today_weekday_ru() -> str:
-    return WEEKDAYS[date.today().weekday()]
+    return WEEKDAYS[today_msk().weekday()]
+
+
+def weekday_ru(value: date) -> str:
+    return WEEKDAYS[value.weekday()]
+
+
+def now_msk() -> datetime:
+    return datetime.now(config.BOT_TIMEZONE)
+
+
+def today_msk() -> date:
+    return now_msk().date()
+
+
+def _as_aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _to_utc_iso(value: datetime) -> str:
+    return _as_aware_utc(value).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _to_moscow(value: datetime) -> datetime:
+    return _as_aware_utc(value).astimezone(config.BOT_TIMEZONE)
+
+
+def _next_auto_review_at(base_dt: Optional[datetime] = None) -> datetime:
+    base = base_dt or now_msk()
+    target = base.replace(
+        hour=config.POST_HOUR,
+        minute=config.POST_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    if base >= target:
+        target += timedelta(days=1)
+    return target
+
+
+def _is_target_channel(chat) -> bool:
+    if not chat or not config.CHANNEL_ID:
+        return False
+    target = config.CHANNEL_ID.strip()
+    if target.startswith("@"):
+        return bool(chat.username) and f"@{chat.username}".lower() == target.lower()
+    return str(chat.id) == target
+
+
+def _extract_channel_text(message: Message) -> str:
+    return _normalize_text((message.text or message.caption or "").strip())
+
+
+def _looks_like_post_candidate(text: str) -> bool:
+    if not text:
+        return False
+    if text.startswith("/"):
+        return False
+    alnum_len = sum(1 for ch in text if ch.isalnum())
+    return alnum_len >= 3
+
+
+def _observation_cb_data(action: str, observation_id: int) -> str:
+    return f"{CB_OBS_PREFIX}{action}:{observation_id}"
+
+
+def _parse_observation_cb(payload: str) -> tuple[Optional[str], Optional[int]]:
+    if not payload.startswith(CB_OBS_PREFIX):
+        return None, None
+    raw = payload[len(CB_OBS_PREFIX):]
+    if ":" not in raw:
+        return None, None
+    action, obs_id_raw = raw.split(":", 1)
+    if not obs_id_raw.isdigit():
+        return None, None
+    return action, int(obs_id_raw)
 
 
 def _is_admin_chat(chat_id: Optional[int]) -> bool:
@@ -148,11 +229,98 @@ def _preview_keyboard(session_key: str, can_refine_more: bool = False) -> Inline
     )
 
 
+def _manual_post_keyboard(observation_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Да, записать",
+                    callback_data=_observation_cb_data(CB_OBS_CONFIRM, observation_id),
+                ),
+                InlineKeyboardButton(
+                    "Нет, игнорировать",
+                    callback_data=_observation_cb_data(CB_OBS_IGNORE, observation_id),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "Подобрать варианты",
+                    callback_data=_observation_cb_data(CB_OBS_PREPARE, observation_id),
+                ),
+            ],
+        ]
+    )
+
+
 def _variants_text(variants: List[str]) -> str:
     lines = ["Выбери вариант поста за сегодня:"]
     for idx, item in enumerate(variants[:5], 1):
         lines.append(f"{idx}. {_normalize_text(item)}")
     return "\n".join(lines)
+
+
+def _observation_message_link(observation: dict) -> str:
+    username = (observation.get("channel_username") or "").strip()
+    message_id = observation.get("message_id")
+    if username and message_id:
+        return f"https://t.me/{username}/{message_id}"
+    return ""
+
+
+def _observation_summary(observation: dict) -> str:
+    message_date = observation.get("message_date_utc")
+    preview = _normalize_text(observation.get("message_text") or "")
+    preview = preview if len(preview) <= 220 else f"{preview[:217]}..."
+    if message_date:
+        try:
+            dt_msk = _to_moscow(datetime.fromisoformat(message_date.replace("Z", "+00:00")))
+            when = dt_msk.strftime("%H:%M")
+        except Exception:
+            when = "неизвестно"
+    else:
+        when = "неизвестно"
+    link = _observation_message_link(observation)
+    lines = [
+        f"Время в канале: {when}",
+        f"Текст: {preview or 'без текста'}",
+    ]
+    if link:
+        lines.append(f"Ссылка: {link}")
+    return "\n".join(lines)
+
+
+async def _notify_manual_candidate(
+    bot: Bot,
+    chat_id: int,
+    observation: dict,
+    intro: str,
+    mark_as_asked: bool = False,
+) -> None:
+    if mark_as_asked and observation.get("review_status") == repository.OBS_STATUS_NEW:
+        await repository.mark_channel_observation_asked(
+            config.DB_PATH,
+            observation_id=int(observation["id"]),
+            asked_at=_to_utc_iso(now_msk()),
+        )
+        observation["review_status"] = repository.OBS_STATUS_ASKED
+    text = (
+        f"{intro}\n\n"
+        f"{_observation_summary(observation)}\n\n"
+        "Считать это постом за сегодня?"
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=_manual_post_keyboard(int(observation["id"])),
+    )
+
+
+async def _latest_unresolved_candidate_for_today() -> Optional[dict]:
+    return await repository.get_latest_channel_candidate_for_date(
+        config.DB_PATH,
+        today_msk(),
+        statuses=(repository.OBS_STATUS_NEW, repository.OBS_STATUS_ASKED),
+    )
 
 
 def _timeout_job_name(chat_id: int, post_date: date, session_key: str) -> str:
@@ -250,17 +418,17 @@ async def _send_preview_message(
     )
 
 
-async def _send_to_channel(bot: Bot, html_text: str) -> None:
+async def _send_to_channel(bot: Bot, html_text: str) -> Message:
     # Небольшой retry на случай коротких сетевых сбоев.
     last_error: Optional[Exception] = None
     for attempt in range(1, 4):
         try:
-            await bot.send_message(
+            message = await bot.send_message(
                 chat_id=config.CHANNEL_ID,
                 text=html_text,
                 parse_mode=ParseMode.HTML,
             )
-            return
+            return message
         except Exception as exc:
             last_error = exc
             log.warning("Send to channel failed (attempt %s/3): %s", attempt, exc)
@@ -287,7 +455,7 @@ async def _publish_session_text(
             return "already_posted"
 
         plain_text, html_text = _to_final_post_formats(raw_text, session.day_name, post_date=session.post_date)
-        await _send_to_channel(bot, html_text)
+        sent_message = await _send_to_channel(bot, html_text)
         await repository.insert_post(
             config.DB_PATH,
             post_date=session.post_date,
@@ -296,7 +464,8 @@ async def _publish_session_text(
             approval_status=approval_status,
             ai_provider=session.ai_provider,
             draft_source=draft_source,
-            sent_at=datetime.utcnow().isoformat() + "Z",
+            sent_at=_to_utc_iso(sent_message.date),
+            channel_message_id=sent_message.message_id,
         )
         return "published"
 
@@ -403,6 +572,16 @@ async def _on_review_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+def _status_lines() -> List[str]:
+    """Собирает строки для /status (время, дата, пост, сессия, кандидат, следующий review)."""
+    now = now_msk()
+    today = today_msk()
+    lines = [
+        f"{now.strftime('%H:%M')}, {now.strftime('%d.%m.%Y')}, {today_weekday_ru()}. {config.TIMEZONE_NAME}.",
+    ]
+    return lines
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.message:
         return
@@ -410,17 +589,31 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("Команда недоступна.")
         return
 
-    today = date.today()
+    today = today_msk()
     existing = await repository.get_post_by_date(config.DB_PATH, today)
+    session = _get_session(update.effective_chat.id)
+    next_review = _next_auto_review_at()
+    lines = list(_status_lines())
     if existing:
-        await update.message.reply_text(
-            f"ОК. Сегодня {today_weekday_ru()}. Пост уже опубликован."
-        )
+        lines.append("Пост за сегодня: опубликован.")
+    else:
+        lines.append("Пост за сегодня: ещё нет.")
+    if session and session.post_date == today:
+        lines.append("Активная review-сессия: да.")
+    else:
+        lines.append("Активная review-сессия: нет.")
+    if today.isoformat() in AUTO_CANCELLED_DATES:
+        lines.append("Auto-review на сегодня: отменён админом.")
+    else:
+        lines.append(f"След. auto-review: {next_review.strftime('%H:%M')} ({next_review.strftime('%d.%m')}).")
+    candidate = await _latest_unresolved_candidate_for_today()
+    if candidate:
+        lines.append("Есть неподтверждённое сообщение из канала — ответь на карточку с кнопками или /prepare.")
+    if existing:
+        await update.message.reply_text("\n".join(lines))
         return
-    await update.message.reply_text(
-        f"ОК. Сегодня {today_weekday_ru()}. Провайдер: {config.AI_PROVIDER}. "
-        "Пост за сегодня ещё не опубликован."
-    )
+    lines.append(f"Провайдер: {config.AI_PROVIDER}.")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def cmd_prepare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -432,11 +625,12 @@ async def cmd_prepare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if update.effective_chat.type != "private":
         await update.message.reply_text("Подготовку поста запускай только в личке с ботом.")
         return
+    today = today_msk()
     try:
         ok, reason = await _start_review_session(
             context.bot,
             chat_id=update.effective_chat.id,
-            post_date=date.today(),
+            post_date=today,
             is_auto=False,
             job_queue=context.job_queue,
         )
@@ -446,13 +640,114 @@ async def cmd_prepare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if not ok:
         active = _get_session(update.effective_chat.id)
-        if active and active.post_date == date.today():
+        if active and active.post_date == today:
             await update.message.reply_text(
                 f"{reason} Заверши текущую сессию или нажми /cancel.",
                 reply_markup=_variants_keyboard(active.session_key),
             )
         else:
             await update.message.reply_text(reason)
+
+
+async def _handle_observation_callback(
+    bot: Bot,
+    chat_id: int,
+    query,
+    action: str,
+    observation_id: int,
+    job_queue=None,
+) -> None:
+    """Обработка кнопок по ручному посту из канала: confirm, ignore, prepare."""
+    obs = await repository.get_channel_observation_by_id(config.DB_PATH, observation_id)
+    if not obs:
+        await bot.send_message(chat_id=chat_id, text="Наблюдение не найдено.")
+        return
+    if obs["review_status"] == repository.OBS_STATUS_CONFIRMED:
+        await bot.send_message(chat_id=chat_id, text="Это сообщение уже записано как пост за день.")
+        return
+    if obs["review_status"] == repository.OBS_STATUS_IGNORED:
+        await bot.send_message(chat_id=chat_id, text="Это сообщение уже проигнорировано.")
+        return
+
+    post_date = date.fromisoformat(obs["observed_date_local"])
+    if action == CB_OBS_CONFIRM:
+        existing = await repository.get_post_by_date(config.DB_PATH, post_date)
+        if existing:
+            await repository.mark_channel_observation_reviewed(
+                config.DB_PATH,
+                observation_id=observation_id,
+                status=repository.OBS_STATUS_IGNORED,
+                reviewed_at=_to_utc_iso(now_msk()),
+            )
+            await bot.send_message(chat_id=chat_id, text="Пост за этот день уже есть в базе. Кандидат помечен как игнор.")
+            return
+        await repository.insert_post(
+            config.DB_PATH,
+            post_date=post_date,
+            day_of_week=obs["weekday_local"],
+            message_text=_normalize_text(obs["message_text"] or ""),
+            approval_status=repository.APPROVAL_MANUAL_CHANNEL,
+            ai_provider="manual",
+            draft_source="manual_channel_post",
+            sent_at=obs["message_date_utc"] or _to_utc_iso(now_msk()),
+            channel_message_id=obs["message_id"],
+        )
+        await repository.mark_channel_observation_reviewed(
+            config.DB_PATH,
+            observation_id=observation_id,
+            status=repository.OBS_STATUS_CONFIRMED,
+            reviewed_at=_to_utc_iso(now_msk()),
+        )
+        await bot.send_message(chat_id=chat_id, text="Записал как пост за сегодня. Автопубликация на этот день не пойдёт.")
+        return
+
+    if action == CB_OBS_IGNORE:
+        await repository.mark_channel_observation_reviewed(
+            config.DB_PATH,
+            observation_id=observation_id,
+            status=repository.OBS_STATUS_IGNORED,
+            reviewed_at=_to_utc_iso(now_msk()),
+        )
+        await bot.send_message(chat_id=chat_id, text="Игнорирую. По этому сообщению больше не спрошу.")
+        return
+
+    if action == CB_OBS_PREPARE:
+        await repository.mark_channel_observation_reviewed(
+            config.DB_PATH,
+            observation_id=observation_id,
+            status=repository.OBS_STATUS_IGNORED,
+            reviewed_at=_to_utc_iso(now_msk()),
+        )
+        ok, reason = await _start_review_session(
+            bot,
+            chat_id=chat_id,
+            post_date=post_date,
+            is_auto=False,
+            job_queue=job_queue,
+        )
+        if not ok:
+            await bot.send_message(chat_id=chat_id, text=reason)
+        return
+
+    await bot.send_message(chat_id=chat_id, text="Неизвестное действие.")
+
+
+async def cmd_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or not update.message:
+        return
+    if not _require_admin(update):
+        await update.message.reply_text("Команда недоступна.")
+        return
+    now = now_msk()
+    today = today_msk()
+    next_review = _next_auto_review_at()
+    text = (
+        f"Сейчас у меня {now.strftime('%H:%M')}, {now.strftime('%d.%m.%Y')}, {today_weekday_ru()}. "
+        f"Таймзона: {config.TIMEZONE_NAME}. "
+        f"Следующий auto-review: {next_review.strftime('%H:%M')} ({next_review.strftime('%d.%m')}). "
+        f"Таймаут сессии: {config.REVIEW_TIMEOUT_MINUTES} мин."
+    )
+    await update.message.reply_text(text)
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -484,16 +779,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("Недоступно.", show_alert=True)
         return
 
+    payload = query.data or ""
+    action, obs_id = _parse_observation_cb(payload)
+    if action is not None and obs_id is not None:
+        await query.answer()
+        await _handle_observation_callback(
+            context.bot, chat.id, query, action, obs_id, job_queue=context.job_queue
+        )
+        return
+
     session = _get_session(chat.id)
     if not session:
-        existing_today = await repository.get_post_by_date(config.DB_PATH, date.today())
+        existing_today = await repository.get_post_by_date(config.DB_PATH, today_msk())
         if existing_today:
             await query.answer("Сценарий уже завершён: пост за сегодня опубликован.", show_alert=True)
         else:
             await query.answer("Сценарий неактивен. Запусти /prepare снова.", show_alert=True)
         return
 
-    payload = query.data or ""
     cb_session_key, data = _parse_cb_data(payload)
     if cb_session_key != session.session_key:
         await query.answer("Эта кнопка устарела. Используй актуальное сообщение.", show_alert=True)
@@ -665,7 +968,7 @@ async def on_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def run_today_post(bot: Optional[Bot] = None) -> None:
     """Один автопост на сегодня: сгенерировать, отправить, сохранить в БД."""
-    today = date.today()
+    today = today_msk()
     day_name = today_weekday_ru()
 
     # Уже постили на сегодня?
@@ -679,8 +982,8 @@ async def run_today_post(bot: Optional[Bot] = None) -> None:
     plain_text, html_text = _to_final_post_formats(raw_text, day_name, post_date=today)
 
     send_bot = bot or Bot(token=config.BOT_TOKEN)
-    await _send_to_channel(send_bot, html_text)
-    sent_at = datetime.utcnow().isoformat() + "Z"
+    sent_message = await _send_to_channel(send_bot, html_text)
+    sent_at = _to_utc_iso(sent_message.date if sent_message.date.tzinfo else sent_message.date.replace(tzinfo=timezone.utc))
 
     await repository.insert_post(
         config.DB_PATH,
@@ -691,13 +994,24 @@ async def run_today_post(bot: Optional[Bot] = None) -> None:
         ai_provider=provider,
         draft_source="auto",
         sent_at=sent_at,
+        channel_message_id=sent_message.message_id if sent_message else None,
     )
     log.info("Автопост отправлен (%s): %s", provider, plain_text[:60])
 
 
+def _schedule_next_daily_review(app: Application) -> None:
+    """Планирует следующий daily review на 07:00 Moscow (через run_once)."""
+    if not app or not app.job_queue:
+        return
+    next_msk = _next_auto_review_at()
+    next_utc = next_msk.astimezone(timezone.utc)
+    app.job_queue.run_once(daily_job, when=next_utc)
+    log.info("Следующий daily review запланирован на %s Moscow", next_msk.strftime("%H:%M %d.%m"))
+
+
 def next_run_at() -> datetime:
-    """Следующий запуск — сегодня или завтра в POST_HOUR:POST_MINUTE (локальное время)."""
-    now = datetime.now()
+    """Следующий запуск — сегодня или завтра в POST_HOUR:POST_MINUTE (Europe/Moscow)."""
+    now = now_msk()
     target = now.replace(hour=config.POST_HOUR, minute=config.POST_MINUTE, second=0, microsecond=0)
     if now >= target:
         target += timedelta(days=1)
@@ -710,7 +1024,7 @@ async def scheduler_loop() -> None:
     while True:
         at = next_run_at()
         log.info("Следующий пост запланирован на %s", at)
-        delay = (at - datetime.now()).total_seconds()
+        delay = (at - now_msk()).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
         try:
@@ -720,15 +1034,31 @@ async def scheduler_loop() -> None:
 
 
 async def daily_job(context) -> None:
-    """Ежедневный запуск review-сценария для админа."""
+    """Ежедневный запуск review-сценария для админа (07:00 Moscow)."""
     try:
         if not config.ADMIN_CHAT_ID:
             await run_today_post(bot=context.bot)
+            _schedule_next_daily_review(context.application)
             return
         chat_id = int(config.ADMIN_CHAT_ID)
-        today = date.today()
+        today = today_msk()
         if today.isoformat() in AUTO_CANCELLED_DATES:
             log.info("Daily review skipped: auto-publish cancelled by admin for %s", today)
+            _schedule_next_daily_review(context.application)
+            return
+        existing = await repository.get_post_by_date(config.DB_PATH, today)
+        if existing:
+            log.info("Daily review skipped: post already exists for %s", today)
+            _schedule_next_daily_review(context.application)
+            return
+        candidate = await _latest_unresolved_candidate_for_today()
+        if candidate:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Есть неподтверждённое сообщение в канале за сегодня. "
+                "Ответь на карточку с кнопками (Да/Нет/Подобрать варианты) или /status, /prepare.",
+            )
+            _schedule_next_daily_review(context.application)
             return
         ok, reason = await _start_review_session(
             context.bot,
@@ -739,8 +1069,10 @@ async def daily_job(context) -> None:
         )
         if not ok:
             log.info("Daily review skipped: %s", reason)
+        _schedule_next_daily_review(context.application)
     except Exception as e:
         log.exception("Ошибка при отправке поста: %s", e)
+        _schedule_next_daily_review(context.application)
 
 
 def main() -> None:
@@ -768,19 +1100,86 @@ def _run_with_bot() -> None:
         .build()
     )
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("time", cmd_time))
     app.add_handler(CommandHandler("prepare", cmd_prepare))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_admin_text))
-    app.job_queue.run_daily(daily_job, time=time(config.POST_HOUR, config.POST_MINUTE))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
+    _schedule_next_daily_review(app)
+    interval_sec = max(60, config.CHANNEL_CHECK_INTERVAL_MINUTES * 60)
+    first_delay = max(10, config.CHANNEL_CHECK_FIRST_DELAY_SECONDS)
+    app.job_queue.run_repeating(
+        channel_check_job,
+        interval=interval_sec,
+        first=first_delay,
+        name="channel_hourly_check",
+    )
     log.info(
-        "Бот запущен. Команды в личке (только admin): /status, /prepare, /cancel. "
-        "Авто-review: %02d:%02d, таймаут %d мин.",
+        "Бот запущен. Команды в личке (только admin): /status, /time, /prepare, /cancel. "
+        "Авто-review: %02d:%02d Moscow, таймаут %d мин. Проверка канала: каждые %d мин.",
         config.POST_HOUR,
         config.POST_MINUTE,
         config.REVIEW_TIMEOUT_MINUTES,
+        config.CHANNEL_CHECK_INTERVAL_MINUTES,
     )
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(
+        drop_pending_updates=True,
+        allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY, Update.CHANNEL_POST],
+    )
+
+
+async def channel_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Периодическая проверка: есть ли неподтверждённый кандидат за сегодня — спросить админа один раз."""
+    if not config.ADMIN_CHAT_ID:
+        return
+    chat_id = int(config.ADMIN_CHAT_ID)
+    candidate = await repository.get_latest_channel_candidate_for_date(
+        config.DB_PATH,
+        today_msk(),
+        statuses=(repository.OBS_STATUS_NEW,),
+    )
+    if not candidate:
+        return
+    intro = "Кажется, в канале сегодня появилось сообщение, которого нет у меня в базе. Это считать постом за сегодня?"
+    await _notify_manual_candidate(
+        context.bot,
+        chat_id,
+        candidate,
+        intro=intro,
+        mark_as_asked=True,
+    )
+
+
+async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Получение поста из канала: сохраняем в observations, если сегодня и похоже на пост."""
+    msg = update.channel_post
+    chat = update.effective_chat
+    if not msg or not chat or not _is_target_channel(chat):
+        return
+    msg_dt = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=timezone.utc)
+    observed_date = _to_moscow(msg_dt).date()
+    if observed_date != today_msk():
+        return
+    text = _extract_channel_text(msg)
+    if not _looks_like_post_candidate(text):
+        return
+    existing = await repository.get_post_by_channel_message_id(config.DB_PATH, msg.message_id)
+    if existing:
+        return
+    channel_username = getattr(chat, "username", None)
+    username_str = f"@{channel_username}" if channel_username else None
+    await repository.upsert_channel_observation(
+        config.DB_PATH,
+        channel_chat_id=str(chat.id),
+        channel_username=username_str,
+        message_id=msg.message_id,
+        message_date_utc=_to_utc_iso(msg_dt),
+        observed_date_local=observed_date,
+        weekday_local=weekday_ru(observed_date),
+        message_text=text,
+    )
+    log.info("Channel observation saved: msg_id=%s date=%s", msg.message_id, observed_date.isoformat())
 
 
 async def _post_init(app: Application) -> None:

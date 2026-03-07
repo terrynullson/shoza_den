@@ -1,4 +1,4 @@
--- История постов канала «День, если что»
+﻿-- История постов канала «День, если что»
 -- Статусы одобрения: различаем ручное одобрение, тайм-аут и полностью ручной пост
 
 CREATE TABLE IF NOT EXISTS posts (
@@ -9,17 +9,40 @@ CREATE TABLE IF NOT EXISTS posts (
     approval_status TEXT NOT NULL,
     ai_provider TEXT NOT NULL DEFAULT 'simple',
     draft_source TEXT NOT NULL DEFAULT 'auto',
+    channel_message_id INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     sent_at TEXT,
     UNIQUE(post_date)
 );
 
 -- approval_status:
---   approved_manual  — я выбрал один из вариантов (или отредактировал)
---   timeout          — не успел ответить, ушла заглушка
---   manual_full      — пост написан/выбран полностью вручную (в т.ч. этап 1 без выбора)
---   rejected         — отклонил все варианты (пост не отправлялся или отправили заглушку — можно уточнить логику)
---   approved_auto    — автопост без ручного подтверждения
+--   approved_manual           — выбран и подтверждён вариант
+--   timeout                   — опубликовано по тайм-ауту
+--   manual_full               — полностью ручной текст
+--   rejected                  — отклонено
+--   approved_auto             — автопост без ручного подтверждения
+--   manual_channel_confirmed  — подтверждённый ручной пост из канала
 
 CREATE INDEX IF NOT EXISTS idx_posts_post_date ON posts(post_date);
 CREATE INDEX IF NOT EXISTS idx_posts_approval_status ON posts(approval_status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_message_id ON posts(channel_message_id)
+    WHERE channel_message_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS channel_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_chat_id TEXT NOT NULL,
+    channel_username TEXT,
+    message_id INTEGER NOT NULL,
+    message_date_utc TEXT NOT NULL,
+    observed_date_local DATE NOT NULL,
+    weekday_local TEXT NOT NULL,
+    message_text TEXT NOT NULL,
+    review_status TEXT NOT NULL DEFAULT 'new',
+    asked_at TEXT,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(channel_chat_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_observations_date_status
+    ON channel_observations(observed_date_local, review_status);
