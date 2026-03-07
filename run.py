@@ -50,7 +50,9 @@ CB_CANCEL = "cancel_flow"
 CB_PUBLISH = "publish"
 CB_REFINE = "refine"
 CB_BACK = "back_to_variants"
+CB_REFRESH = "refresh"
 CB_OBS_PREFIX = "obs:"
+MENU_PREFIX = "menu:"
 CB_OBS_CONFIRM = "confirm"
 CB_OBS_IGNORE = "ignore"
 CB_OBS_PREPARE = "prepare"
@@ -159,7 +161,12 @@ def _parse_observation_cb(payload: str) -> tuple[Optional[str], Optional[int]]:
 
 
 def _is_admin_chat(chat_id: Optional[int]) -> bool:
-    return bool(chat_id) and bool(config.ADMIN_CHAT_ID) and str(chat_id) == config.ADMIN_CHAT_ID
+    return bool(chat_id) and int(chat_id) in config.admin_chat_ids()
+
+
+def _is_review_admin(chat_id: Optional[int]) -> bool:
+    rid = config.review_admin_chat_id()
+    return bool(chat_id) and rid is not None and int(chat_id) == rid
 
 
 def _require_admin(update: Update) -> bool:
@@ -206,6 +213,9 @@ def _variants_keyboard(session_key: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("Вариант 5", callback_data=_cb_data(session_key, f"{CB_PICK_PREFIX}4")),
             ],
             [
+                InlineKeyboardButton("Обновить", callback_data=_cb_data(session_key, CB_REFRESH)),
+            ],
+            [
                 InlineKeyboardButton("Свой вариант", callback_data=_cb_data(session_key, CB_OWN)),
                 InlineKeyboardButton("Отмена", callback_data=_cb_data(session_key, CB_CANCEL)),
             ],
@@ -223,6 +233,9 @@ def _preview_keyboard(session_key: str, can_refine_more: bool = False) -> Inline
             ],
             [
                 InlineKeyboardButton("Назад к вариантам", callback_data=_cb_data(session_key, CB_BACK)),
+                InlineKeyboardButton("Обновить", callback_data=_cb_data(session_key, CB_REFRESH)),
+            ],
+            [
                 InlineKeyboardButton("Отмена", callback_data=_cb_data(session_key, CB_CANCEL)),
             ],
         ]
@@ -476,10 +489,12 @@ async def _start_review_session(
     post_date: date,
     is_auto: bool,
     job_queue=None,
+    force: bool = False,
 ) -> tuple[bool, str]:
-    existing_post = await repository.get_post_by_date(config.DB_PATH, post_date)
-    if existing_post:
-        return False, "Пост за сегодня уже опубликован."
+    if not force:
+        existing_post = await repository.get_post_by_date(config.DB_PATH, post_date)
+        if existing_post:
+            return False, "Пост за сегодня уже опубликован."
 
     existing_session = _get_session(chat_id)
     if existing_session and existing_session.post_date == post_date:
@@ -490,13 +505,19 @@ async def _start_review_session(
 
     day_name = WEEKDAYS[post_date.weekday()]
     variants, provider = await _safe_generate_variants(day_name, count=5)
+    if is_auto:
+        source_mode = "daily_auto"
+    elif force:
+        source_mode = "prepare_force"
+    else:
+        source_mode = "manual_prepare"
     session = AdminSession(
         session_key=token_hex(4),
         post_date=post_date,
         day_name=day_name,
         variants=variants,
         ai_provider=provider,
-        source_mode="daily_auto" if is_auto else "manual_prepare",
+        source_mode=source_mode,
     )
     SESSIONS[chat_id] = session
 
@@ -649,6 +670,42 @@ async def cmd_prepare(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await update.message.reply_text(reason)
 
 
+async def cmd_prepare_force(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or not update.message:
+        return
+    if not _require_admin(update):
+        await update.message.reply_text("Команда недоступна.")
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Подготовку поста запускай только в личке с ботом.")
+        return
+    today = today_msk()
+    try:
+        ok, reason = await _start_review_session(
+            context.bot,
+            chat_id=update.effective_chat.id,
+            post_date=today,
+            is_auto=False,
+            job_queue=context.job_queue,
+            force=True,
+        )
+    except Exception:
+        log.exception("Failed to generate variants (prepare_force)")
+        await update.message.reply_text("Не удалось подготовить варианты. Попробуй позже.")
+        return
+    if not ok:
+        active = _get_session(update.effective_chat.id)
+        if active and active.post_date == today:
+            await update.message.reply_text(
+                f"{reason} Заверши текущую сессию или нажми /cancel.",
+                reply_markup=_variants_keyboard(active.session_key),
+            )
+        else:
+            await update.message.reply_text(reason)
+    else:
+        await update.message.reply_text("Режим «повторный подбор»: варианты выше. Можно опубликовать ещё один пост за сегодня.")
+
+
 async def _handle_observation_callback(
     bot: Bot,
     chat_id: int,
@@ -732,6 +789,66 @@ async def _handle_observation_callback(
     await bot.send_message(chat_id=chat_id, text="Неизвестное действие.")
 
 
+def _help_text(admin: bool) -> str:
+    if not admin:
+        return "Это бот для админов канала. Команды недоступны."
+    return (
+        "Команды (admin):\n"
+        "/time — время и следующий auto-review\n"
+        "/status — дата, пост за день, сессия, кандидат из канала\n"
+        "/prepare — подобрать 5 вариантов поста на сегодня\n"
+        "/prepare_force — подобрать варианты даже если пост уже был\n"
+        "/cancel — отменить активную сессию\n"
+        "/help — этот список"
+    )
+
+
+def _help_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Статус", callback_data=f"{MENU_PREFIX}status"),
+                InlineKeyboardButton("Время", callback_data=f"{MENU_PREFIX}time"),
+            ],
+            [
+                InlineKeyboardButton("Подобрать варианты", callback_data=f"{MENU_PREFIX}prepare"),
+                InlineKeyboardButton("Помощь", callback_data=f"{MENU_PREFIX}help"),
+            ],
+            [InlineKeyboardButton("Отмена", callback_data=f"{MENU_PREFIX}cancel")],
+        ]
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or not update.message:
+        return
+    admin = _is_admin_chat(update.effective_chat.id)
+    if not admin:
+        await update.message.reply_text(
+            "Привет. Я бот для ежедневного поста в канал. "
+            "Команды доступны только администраторам."
+        )
+        return
+    text = (
+        "Привет. Я бот для ежедневного поста в канал.\n\n"
+        "Умею: подбирать варианты поста, дорабатывать текст, публиковать. "
+        "По утрам присылаю варианты на выбор; по таймауту могу опубликовать сам. "
+        "Слежу за ручными постами в канале и спрашиваю, записать ли их.\n\n"
+    ) + _help_text(admin=True)
+    await update.message.reply_text(text, reply_markup=_help_keyboard())
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or not update.message:
+        return
+    admin = _is_admin_chat(update.effective_chat.id)
+    text = _help_text(admin)
+    if admin:
+        await update.message.reply_text(text, reply_markup=_help_keyboard())
+    else:
+        await update.message.reply_text(text)
+
+
 async def cmd_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.effective_chat or not update.message:
         return
@@ -780,6 +897,71 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     payload = query.data or ""
+    if payload.startswith(MENU_PREFIX):
+        await query.answer()
+        action = payload[len(MENU_PREFIX):].strip()
+        if action == "status":
+            today = today_msk()
+            existing = await repository.get_post_by_date(config.DB_PATH, today)
+            session = _get_session(chat.id)
+            next_review = _next_auto_review_at()
+            lines = list(_status_lines())
+            if existing:
+                lines.append("Пост за сегодня: опубликован.")
+            else:
+                lines.append("Пост за сегодня: ещё нет.")
+            if session and session.post_date == today:
+                lines.append("Активная review-сессия: да.")
+            else:
+                lines.append("Активная review-сессия: нет.")
+            if today.isoformat() in AUTO_CANCELLED_DATES:
+                lines.append("Auto-review на сегодня: отменён админом.")
+            else:
+                lines.append(f"След. auto-review: {next_review.strftime('%H:%M')} ({next_review.strftime('%d.%m')}).")
+            candidate = await _latest_unresolved_candidate_for_today()
+            if candidate:
+                lines.append("Есть неподтверждённое сообщение из канала.")
+            if not existing:
+                lines.append(f"Провайдер: {config.AI_PROVIDER}.")
+            await context.bot.send_message(chat_id=chat.id, text="\n".join(lines))
+        elif action == "time":
+            now = now_msk()
+            next_review = _next_auto_review_at()
+            text = (
+                f"Сейчас {now.strftime('%H:%M')}, {now.strftime('%d.%m.%Y')}, {today_weekday_ru()}. "
+                f"{config.TIMEZONE_NAME}. След. auto-review: {next_review.strftime('%H:%M')}."
+            )
+            await context.bot.send_message(chat_id=chat.id, text=text)
+        elif action == "prepare":
+            session = _get_session(chat.id)
+            if session and session.post_date == today_msk():
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text="Уже есть активная сессия. Используй кнопки под сообщением или /cancel.",
+                    reply_markup=_variants_keyboard(session.session_key),
+                )
+            else:
+                ok, reason = await _start_review_session(
+                    context.bot, chat.id, today_msk(), is_auto=False, job_queue=context.job_queue
+                )
+                if not ok:
+                    await context.bot.send_message(chat_id=chat.id, text=reason)
+        elif action == "help":
+            await context.bot.send_message(
+                chat_id=chat.id, text=_help_text(admin=True), reply_markup=_help_keyboard()
+            )
+        elif action == "cancel":
+            session = _get_session(chat.id)
+            if session:
+                _cancel_timeout_job(context.job_queue, session)
+                if session.source_mode == "daily_auto":
+                    AUTO_CANCELLED_DATES.add(session.post_date.isoformat())
+                _drop_session(chat.id)
+                await context.bot.send_message(chat_id=chat.id, text="Сценарий отменён.")
+            else:
+                await context.bot.send_message(chat_id=chat.id, text="Активного сценария нет.")
+        return
+
     action, obs_id = _parse_observation_cb(payload)
     if action is not None and obs_id is not None:
         await query.answer()
@@ -802,6 +984,42 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("Эта кнопка устарела. Используй актуальное сообщение.", show_alert=True)
         return
     await query.answer()
+
+    if data == CB_REFRESH:
+        _cancel_timeout_job(context.job_queue, session)
+        try:
+            variants, provider = await _safe_generate_variants(session.day_name, count=5)
+        except Exception:
+            log.exception("Refresh variants failed")
+            await context.bot.send_message(chat_id=chat.id, text="Не удалось обновить варианты. Попробуй ещё раз.")
+            return
+        session.variants = variants
+        session.ai_provider = provider
+        session.session_key = token_hex(4)
+        session.selected_index = None
+        session.current_text = ""
+        session.preview_text = ""
+        session.waiting_for = None
+        session.draft_source = "ai_variant"
+        if session.source_mode == "daily_auto" and context.job_queue:
+            timeout_minutes = max(1, int(config.REVIEW_TIMEOUT_MINUTES))
+            session.timeout_job_name = _timeout_job_name(chat.id, session.post_date, session.session_key)
+            context.job_queue.run_once(
+                _on_review_timeout,
+                when=timeout_minutes * 60,
+                name=session.timeout_job_name,
+                data={
+                    "chat_id": chat.id,
+                    "session_key": session.session_key,
+                    "post_date": session.post_date.isoformat(),
+                },
+            )
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text="Новая пятёрка вариантов:\n\n" + _variants_text(variants),
+            reply_markup=_variants_keyboard(session.session_key),
+        )
+        return
 
     if data.startswith(CB_PICK_PREFIX):
         idx_raw = data.replace(CB_PICK_PREFIX, "", 1)
@@ -879,12 +1097,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 if session.draft_source.startswith("manual")
                 else repository.APPROVAL_APPROVED
             )
+            draft_source = (
+                "prepare_force" if session.source_mode == "prepare_force" else session.draft_source
+            )
             status = await _publish_session_text(
                 context.bot,
                 session=session,
                 raw_text=session.current_text,
                 approval_status=approval_status,
-                draft_source=session.draft_source,
+                draft_source=draft_source,
             )
         except Exception:
             log.exception("Manual publish failed")
@@ -1034,13 +1255,13 @@ async def scheduler_loop() -> None:
 
 
 async def daily_job(context) -> None:
-    """Ежедневный запуск review-сценария для админа (07:00 Moscow)."""
+    """Ежедневный запуск review-сценария для review-admin (07:00 Moscow)."""
     try:
-        if not config.ADMIN_CHAT_ID:
+        chat_id = config.review_admin_chat_id()
+        if not chat_id:
             await run_today_post(bot=context.bot)
             _schedule_next_daily_review(context.application)
             return
-        chat_id = int(config.ADMIN_CHAT_ID)
         today = today_msk()
         if today.isoformat() in AUTO_CANCELLED_DATES:
             log.info("Daily review skipped: auto-publish cancelled by admin for %s", today)
@@ -1085,7 +1306,7 @@ def main() -> None:
         asyncio.run(_run_once())
         return
     # С админом: бот слушает команды и по расписанию постит (одна точка входа)
-    if config.ADMIN_CHAT_ID:
+    if config.admin_chat_ids():
         _run_with_bot()
     else:
         asyncio.run(scheduler_loop())
@@ -1099,9 +1320,12 @@ def _run_with_bot() -> None:
         .post_init(_post_init)
         .build()
     )
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("time", cmd_time))
     app.add_handler(CommandHandler("prepare", cmd_prepare))
+    app.add_handler(CommandHandler("prepare_force", cmd_prepare_force))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_admin_text))
@@ -1116,7 +1340,7 @@ def _run_with_bot() -> None:
         name="channel_hourly_check",
     )
     log.info(
-        "Бот запущен. Команды в личке (только admin): /status, /time, /prepare, /cancel. "
+        "Бот запущен. Команды (admin): /start, /help, /status, /time, /prepare, /prepare_force, /cancel. "
         "Авто-review: %02d:%02d Moscow, таймаут %d мин. Проверка канала: каждые %d мин.",
         config.POST_HOUR,
         config.POST_MINUTE,
@@ -1130,10 +1354,10 @@ def _run_with_bot() -> None:
 
 
 async def channel_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Периодическая проверка: есть ли неподтверждённый кандидат за сегодня — спросить админа один раз."""
-    if not config.ADMIN_CHAT_ID:
+    """Периодическая проверка: есть ли неподтверждённый кандидат за сегодня — спросить review-admin один раз."""
+    chat_id = config.review_admin_chat_id()
+    if not chat_id:
         return
-    chat_id = int(config.ADMIN_CHAT_ID)
     candidate = await repository.get_latest_channel_candidate_for_date(
         config.DB_PATH,
         today_msk(),

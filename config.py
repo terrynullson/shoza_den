@@ -14,7 +14,35 @@ def _env(key: str, default: str = "") -> str:
 # Telegram
 BOT_TOKEN = _env("SHOZA_BOT_TOKEN")
 CHANNEL_ID = _env("SHOZA_CHANNEL_ID")  # @shoza_den или -1001234567890
-ADMIN_CHAT_ID = _env("SHOZA_ADMIN_CHAT_ID")  # chat_id для admin workflow
+# Один админ (совместимость): SHOZA_ADMIN_CHAT_ID=123
+# Несколько: SHOZA_ADMIN_CHAT_IDS=123,456,789
+# Кто получает утренний auto-review: SHOZA_REVIEW_ADMIN_CHAT_ID=123
+ADMIN_CHAT_ID = _env("SHOZA_ADMIN_CHAT_ID")
+ADMIN_CHAT_IDS_RAW = _env("SHOZA_ADMIN_CHAT_IDS")
+REVIEW_ADMIN_CHAT_ID = _env("SHOZA_REVIEW_ADMIN_CHAT_ID")
+
+
+def admin_chat_ids() -> set:
+    """Множество chat_id админов. Если задан ADMIN_CHAT_IDS — парсим; иначе один ADMIN_CHAT_ID."""
+    if ADMIN_CHAT_IDS_RAW:
+        return {int(x.strip()) for x in ADMIN_CHAT_IDS_RAW.split(",") if x.strip()}
+    if ADMIN_CHAT_ID:
+        try:
+            return {int(ADMIN_CHAT_ID)}
+        except ValueError:
+            pass
+    return set()
+
+
+def review_admin_chat_id():
+    """Chat_id того, кто получает auto-review. Если не задан — первый из списка админов."""
+    if REVIEW_ADMIN_CHAT_ID:
+        try:
+            return int(REVIEW_ADMIN_CHAT_ID)
+        except ValueError:
+            pass
+    ids = admin_chat_ids()
+    return min(ids) if ids else None
 
 # AI: simple | yandex | deepseek | local
 AI_PROVIDER = _env("SHOZA_AI_PROVIDER", "deepseek")
