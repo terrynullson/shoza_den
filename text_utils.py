@@ -10,13 +10,20 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
+def ensure_lowercase_start(text: str) -> str:
+    """Все тексты канала начинаются с маленькой буквы."""
+    if not text or not text[0].isalpha():
+        return text
+    return text[0].lower() + text[1:]
+
+
 def ensure_day_present(text: str, day_name: str) -> str:
     pattern = rf"(?i)\b{re.escape(day_name)}\b"
     if re.search(pattern, text):
         return text
     if not text:
-        return f"Сегодня {day_name}."
-    return f"Сегодня {day_name}. {text}"
+        return f"сегодня {day_name}."
+    return f"сегодня {day_name}. {text}"
 
 
 HOLIDAY_PS_BY_DATE: dict[tuple[int, int], List[str]] = {
@@ -71,6 +78,7 @@ def to_final_post_formats(raw_text: str, day_name: str, post_date: date | None =
     - html_text для отправки в Telegram с обязательным жирным днём недели.
     """
     plain = ensure_day_present(normalize_text(raw_text), day_name)
+    plain = ensure_lowercase_start(plain)
     effective_date = post_date or date.today()
     holiday_ps = get_holiday_ps(effective_date, plain)
     if holiday_ps and "p.s." not in plain.lower():
@@ -79,7 +87,7 @@ def to_final_post_formats(raw_text: str, day_name: str, post_date: date | None =
     pattern = rf"(?i)\b{re.escape(day_name)}\b"
     match = re.search(pattern, plain)
     if not match:
-        plain = f"Сегодня {day_name}. {plain}".strip()
+        plain = ensure_lowercase_start(f"сегодня {day_name}. {plain}".strip())
         match = re.search(pattern, plain)
     if not match:
         return plain, html.escape(plain)

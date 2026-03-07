@@ -46,6 +46,16 @@ class TestFormatting(unittest.TestCase):
         )
         self.assertNotIn("p.s.", plain.lower())
 
+    def test_ensure_lowercase_start(self):
+        self.assertEqual(text_utils.ensure_lowercase_start("Суббота пришла"), "суббота пришла")
+        self.assertEqual(text_utils.ensure_lowercase_start("уже строчная"), "уже строчная")
+        self.assertEqual(text_utils.ensure_lowercase_start(""), "")
+        self.assertEqual(text_utils.ensure_lowercase_start("  "), "  ")
+
+    def test_final_post_starts_with_lowercase(self):
+        plain, _ = text_utils.to_final_post_formats("нет дня в тексте", "пятница")
+        self.assertTrue(plain[0].islower(), f"expected lowercase start, got: {plain[:50]}")
+
 
 class TestDeepSeekParsing(unittest.TestCase):
     def test_extract_variants_from_fenced_json(self):
