@@ -464,11 +464,28 @@ async def _publish_session_text(
     """
     async with PUBLISH_LOCK:
         existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
-        if existing:
+        if existing and session.source_mode != "prepare_force":
             return "already_posted"
 
         plain_text, html_text = _to_final_post_formats(raw_text, session.day_name, post_date=session.post_date)
         sent_message = await _send_to_channel(bot, html_text)
+        sent_at_iso = _to_utc_iso(sent_message.date)
+        ch_id = sent_message.message_id
+
+        if existing and session.source_mode == "prepare_force":
+            await repository.update_post_by_date(
+                config.DB_PATH,
+                post_date=session.post_date,
+                day_of_week=session.day_name,
+                message_text=plain_text,
+                approval_status=approval_status,
+                ai_provider=session.ai_provider,
+                draft_source=draft_source,
+                sent_at=sent_at_iso,
+                channel_message_id=ch_id,
+            )
+            return "published"
+
         await repository.insert_post(
             config.DB_PATH,
             post_date=session.post_date,
@@ -477,8 +494,8 @@ async def _publish_session_text(
             approval_status=approval_status,
             ai_provider=session.ai_provider,
             draft_source=draft_source,
-            sent_at=_to_utc_iso(sent_message.date),
-            channel_message_id=sent_message.message_id,
+            sent_at=sent_at_iso,
+            channel_message_id=ch_id,
         )
         return "published"
 
@@ -1079,7 +1096,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == CB_PUBLISH:
         existing = await repository.get_post_by_date(config.DB_PATH, session.post_date)
-        if existing:
+        if existing and session.source_mode != "prepare_force":
             _cancel_timeout_job(context.job_queue, session)
             _drop_session(chat.id)
             await context.bot.send_message(

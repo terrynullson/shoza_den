@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Доступ к SQLite. Минимальный слой без тяжёлой миграционной системы.
 """
@@ -163,6 +163,43 @@ async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
         )
         row = await cur.fetchone()
         return dict(row) if row else None
+    finally:
+        await conn.close()
+
+
+async def update_post_by_date(
+    db_path: str,
+    post_date: date,
+    day_of_week: str,
+    message_text: str,
+    approval_status: str,
+    ai_provider: str,
+    draft_source: str,
+    sent_at: Optional[str],
+    channel_message_id: Optional[int],
+) -> None:
+    """Обновляет существующую запись по post_date (для prepare_force — второй пост за день)."""
+    conn = await get_connection(db_path)
+    try:
+        await conn.execute(
+            """
+            UPDATE posts
+            SET day_of_week = ?, message_text = ?, approval_status = ?,
+                ai_provider = ?, draft_source = ?, sent_at = ?, channel_message_id = ?
+            WHERE post_date = ?
+            """,
+            (
+                day_of_week,
+                message_text,
+                approval_status,
+                ai_provider,
+                draft_source,
+                sent_at,
+                channel_message_id,
+                post_date.isoformat(),
+            ),
+        )
+        await conn.commit()
     finally:
         await conn.close()
 

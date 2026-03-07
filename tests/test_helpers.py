@@ -57,6 +57,30 @@ class TestFormatting(unittest.TestCase):
         self.assertTrue(plain[0].islower(), f"expected lowercase start, got: {plain[:50]}")
 
 
+class TestLangPometa(unittest.TestCase):
+    def test_extract_lang_pometa_inline(self):
+        text, pometa = text_utils._extract_lang_pometa("mamma mia *(ит., «мама мия»)*, суббота")
+        self.assertEqual(pometa, "ит., «мама мия»")
+        self.assertIn("mamma mia", text)
+        self.assertNotIn("ит.,", text)
+
+    def test_extract_lang_pometa_no_pometa(self):
+        text, pometa = text_utils._extract_lang_pometa("просто суббота и никакого французского")
+        self.assertIsNone(pometa)
+        self.assertEqual(text, "просто суббота и никакого французского")
+
+    def test_final_post_formats_pometa_on_separate_line(self):
+        plain, html = text_utils.to_final_post_formats(
+            "c'est la vie *(франц., «такова жизнь»)*, а вообще среда",
+            "среда",
+        )
+        self.assertIn("c'est la vie", plain)
+        self.assertNotIn("франц.", plain)
+        self.assertIn("\n\n<i>", html)
+        self.assertIn("</i>", html)
+        self.assertIn("франц.", html)
+
+
 class TestDeepSeekParsing(unittest.TestCase):
     def test_extract_variants_from_fenced_json(self):
         raw = '```json\n["a", "b", "c"]\n```'

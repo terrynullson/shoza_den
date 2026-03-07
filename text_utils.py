@@ -71,13 +71,36 @@ def get_holiday_ps(post_date: date, base_text: str = "") -> str:
     return variants[idx]
 
 
+# Паттерн языковой пометы в тексте: *(сокр., «перевод»)* или (сокр., «перевод»)
+# Помету выносим на отдельную строку курсивом; добавляем только если она реально есть в тексте.
+_POMETA_PATTERN = re.compile(
+    r"\*?\s*\(([^)]+,\s*«[^»]+»)\)\s*\*?",
+    re.UNICODE,
+)
+
+
+def _extract_lang_pometa(text: str) -> tuple[str, str | None]:
+    """
+    Ищет в тексте языковую помету вида (ит., «мама мия») или *(франц., «такова жизнь»)*.
+    Возвращает (текст без пометы, извлечённая помета или None).
+    """
+    m = _POMETA_PATTERN.search(text)
+    if not m:
+        return text, None
+    pometa_inner = m.group(1).strip()
+    plain_clean = text[: m.start()] + text[m.end() :]
+    plain_clean = re.sub(r"\s+", " ", plain_clean).strip()
+    return plain_clean, pometa_inner
+
+
 def to_final_post_formats(raw_text: str, day_name: str, post_date: date | None = None) -> tuple[str, str]:
     """
     Возвращает:
     - plain_text для хранения в БД;
-    - html_text для отправки в Telegram с обязательным жирным днём недели.
+    - html_text для отправки в Telegram (жирный день недели; языковая помета на отдельной строке курсивом).
     """
     plain = ensure_day_present(normalize_text(raw_text), day_name)
+    plain, pometa = _extract_lang_pometa(plain)
     plain = ensure_lowercase_start(plain)
     effective_date = post_date or date.today()
     holiday_ps = get_holiday_ps(effective_date, plain)
@@ -90,12 +113,18 @@ def to_final_post_formats(raw_text: str, day_name: str, post_date: date | None =
         plain = ensure_lowercase_start(f"сегодня {day_name}. {plain}".strip())
         match = re.search(pattern, plain)
     if not match:
-        return plain, html.escape(plain)
+        html_out = html.escape(plain)
+        if pometa:
+            html_out += "\n\n<i>(" + html.escape(pometa) + ")</i>"
+        return plain, html_out
 
-    before = html.escape(plain[:match.start()])
+    before = html.escape(plain[: match.start()])
     day = html.escape(match.group(0))
-    after = html.escape(plain[match.end():])
-    return plain, f"{before}<b>{day}</b>{after}"
+    after = html.escape(plain[match.end() :])
+    html_out = f"{before}<b>{day}</b>{after}"
+    if pometa:
+        html_out += "\n\n<i>(" + html.escape(pometa) + ")</i>"
+    return plain, html_out
 
 
 def cb_data(session_key: str, action: str) -> str:
