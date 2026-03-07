@@ -1,4 +1,4 @@
-﻿-- История постов канала «День, если что»
+-- История постов канала «День, если что»
 -- Статусы одобрения: различаем ручное одобрение, тайм-аут и полностью ручной пост
 
 CREATE TABLE IF NOT EXISTS posts (
@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS posts (
 
 CREATE INDEX IF NOT EXISTS idx_posts_post_date ON posts(post_date);
 CREATE INDEX IF NOT EXISTS idx_posts_approval_status ON posts(approval_status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_message_id ON posts(channel_message_id)
-    WHERE channel_message_id IS NOT NULL;
+-- idx_posts_channel_message_id создаётся в repository._migrate_columns() после добавления колонки
+-- (на старых БД колонки ещё нет при первом выполнении schema.sql)
 
 CREATE TABLE IF NOT EXISTS channel_observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
