@@ -167,6 +167,33 @@ async def get_post_by_date(db_path: str, post_date: date) -> Optional[dict]:
         await conn.close()
 
 
+async def get_post_counts_by_date(db_path: str, post_date: date) -> tuple[int, int]:
+    """
+    Возвращает (aut_count, manual_count) за дату:
+    - aut: посты, опубликованные ботом (любой источник кроме manual_channel_confirmed);
+    - manual: посты с approval_status = manual_channel_confirmed (ручной пост в канале, подтверждён ботом).
+    """
+    conn = await get_connection(db_path)
+    try:
+        cur = await conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN approval_status = ? THEN 1 ELSE 0 END),
+                SUM(CASE WHEN approval_status != ? THEN 1 ELSE 0 END)
+            FROM posts WHERE post_date = ?
+            """,
+            (APPROVAL_MANUAL_CHANNEL, APPROVAL_MANUAL_CHANNEL, post_date.isoformat()),
+        )
+        row = await cur.fetchone()
+        if not row or (row[0] is None and row[1] is None):
+            return 0, 0
+        manual = int(row[0] or 0)
+        aut = int(row[1] or 0)
+        return aut, manual
+    finally:
+        await conn.close()
+
+
 async def update_post_by_date(
     db_path: str,
     post_date: date,

@@ -628,14 +628,11 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     today = today_msk()
-    existing = await repository.get_post_by_date(config.DB_PATH, today)
+    aut, manual = await repository.get_post_counts_by_date(config.DB_PATH, today)
     session = _get_session(update.effective_chat.id)
     next_review = _next_auto_review_at()
     lines = list(_status_lines())
-    if existing:
-        lines.append("Пост за сегодня: опубликован.")
-    else:
-        lines.append("Пост за сегодня: ещё нет.")
+    lines.append(f"Постов за сегодня: авт. — {aut}, руч. — {manual}.")
     if session and session.post_date == today:
         lines.append("Активная review-сессия: да.")
     else:
@@ -647,7 +644,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     candidate = await _latest_unresolved_candidate_for_today()
     if candidate:
         lines.append("Есть неподтверждённое сообщение из канала — ответь на карточку с кнопками или /prepare.")
-    if existing:
+    if aut + manual > 0:
         await update.message.reply_text("\n".join(lines))
         return
     lines.append(f"Провайдер: {config.AI_PROVIDER}.")
@@ -919,14 +916,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         action = payload[len(MENU_PREFIX):].strip()
         if action == "status":
             today = today_msk()
-            existing = await repository.get_post_by_date(config.DB_PATH, today)
+            aut, manual = await repository.get_post_counts_by_date(config.DB_PATH, today)
             session = _get_session(chat.id)
             next_review = _next_auto_review_at()
             lines = list(_status_lines())
-            if existing:
-                lines.append("Пост за сегодня: опубликован.")
-            else:
-                lines.append("Пост за сегодня: ещё нет.")
+            lines.append(f"Постов за сегодня: авт. — {aut}, руч. — {manual}.")
             if session and session.post_date == today:
                 lines.append("Активная review-сессия: да.")
             else:
@@ -938,7 +932,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             candidate = await _latest_unresolved_candidate_for_today()
             if candidate:
                 lines.append("Есть неподтверждённое сообщение из канала.")
-            if not existing:
+            if aut + manual == 0:
                 lines.append(f"Провайдер: {config.AI_PROVIDER}.")
             await context.bot.send_message(chat_id=chat.id, text="\n".join(lines))
         elif action == "time":
